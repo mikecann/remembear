@@ -32,7 +32,9 @@ public enum ClaudeReply {
             if !stderr.isEmpty { parts.append(stderr) }
             let description = "claude error: " + parts.joined(separator: " · ")
             let status = description.range(of: #"API Error: \d{3}"#, options: .regularExpression).map { String(description[$0]) }
-            let kind = ClaudeLogins.loginProblem(description) ?? status ?? (json["subtype"] as? String) ?? "unknown"
+            // An error reply can still say "success" as its subtype, which would read as nonsense in the log.
+            let subtype = (json["subtype"] as? String).flatMap { $0 == "success" ? nil : $0 }
+            let kind = ClaudeLogins.loginProblem(description) ?? status ?? subtype ?? "unknown"
             throw Failure(description, logged: "claude error: \(kind)")
         }
         guard let result = json["result"] as? String, !result.isEmpty else {

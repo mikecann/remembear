@@ -40,4 +40,9 @@ final class ClaudeReplyTests: XCTestCase {
         let other = try XCTUnwrap(failure(out: #"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Reviewing a mortgage offer"}"#))
         XCTAssertEqual(other.logged, "claude error: error_during_execution")
     }
+
+    func testAnErrorReplyThatSaysSuccessLogsAsUnknown() throws {
+        let odd = try XCTUnwrap(failure(out: #"{"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}"#))
+        XCTAssertEqual(odd.logged, "claude error: unknown")
+    }
 }
