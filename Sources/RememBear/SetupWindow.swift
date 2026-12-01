@@ -44,6 +44,9 @@ final class SetupModel: ObservableObject {
     private var timer: Timer?
 
     func start() {
+        // Shown again while open (Permissions…, or opening the app again):
+        // one timer, not one more each time.
+        timer?.invalidate()
         refresh()
         // Scheduled on the main run loop, so it refreshes on the main thread.
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }

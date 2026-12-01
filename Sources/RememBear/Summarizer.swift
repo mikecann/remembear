@@ -11,12 +11,14 @@ final class Summarizer {
     private let store: EventStore
     private let work = DispatchQueue(label: "remembear.summarize")
     private var timer: Timer?
-    private var running = false
+    private let gateLock = NSLock()
+    private var gate = PassGate()
     private var attempts: [TimeWindow: Int] = [:]
     private var retryAfter: [TimeWindow: Date] = [:]
     private var logins: ClaudeLogins
 
     /// For the menu: the newest summary's title and file, and the last error.
+    /// Set on the main thread, where the menu reads them.
     private(set) var latest: (title: String, url: URL)?
     private(set) var lastError: String?
 
@@ -30,15 +32,24 @@ final class Summarizer {
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.kick() }
         timer?.tolerance = 10
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.kick() }
-        work.async { [self] in latest = newestSummary() }
+        work.async { [self] in
+            let newest = newestSummary()
+            DispatchQueue.main.async { [self] in latest = newest }
+        }
     }
 
     func kick() {
+        guard gateLock.withLock({ gate.kick() }) else { return }
+        runPass()
+    }
+
+    /// One pass, then the next straight away if it was kicked meanwhile.
+    /// That one queues behind whatever came in during the pass, so a Forget
+    /// runs once the current pass is done.
+    private func runPass() {
         work.async { [self] in
-            guard !running else { return }
-            running = true
-            defer { running = false }
             pass()
+            if gateLock.withLock({ gate.passEnded() }) { runPass() }
         }
     }
 
@@ -113,15 +124,19 @@ final class Summarizer {
             try FileManager.default.moveItem(at: temp, to: url)
             attempts[window] = nil
             retryAfter[window] = nil
-            lastError = nil
-            latest = (draft.title, url)
-            Log.info("wrote \(window) with \(model) in \(Int(Date().timeIntervalSince(started)))s (\(detail)): \(draft.title)")
+            DispatchQueue.main.async { [self] in
+                lastError = nil
+                latest = (draft.title, url)
+            }
+            // No title: the log keeps no activity content (README).
+            Log.info("wrote \(window) with \(model) in \(Int(Date().timeIntervalSince(started)))s (\(detail))")
             return url
         } catch {
             let n = attempts[window, default: 0]
             attempts[window] = n + 1
             retryAfter[window] = Date().addingTimeInterval(Schedule.retryDelay(attempt: n))
-            lastError = "\(error)"
+            let message = "\(error)"
+            DispatchQueue.main.async { [self] in lastError = message }
             Log.info("failed \(window) (attempt \(n + 1), \(detail)): \(error)")
             // Only the fact goes to Sentry: the error can quote the summary.
             if n + 1 == 3 { Reporter.report(.summaryFailing) }
@@ -185,19 +200,19 @@ final class Summarizer {
         return (SummaryFile.title(of: text) ?? newest.value.lastPathComponent, newest.value)
     }
 
-    /// Deletes summaries and raw events whose window overlaps the last
-    /// `interval`. Agent Archive mirrors recent deletions, so its copies go too.
-    func forget(last interval: TimeInterval) {
-        // The cutoff is taken now, not when the queue gets to it: a backlog
-        // of summaries ahead of it could otherwise shrink the hour.
-        let since = Date().addingTimeInterval(-interval)
+    /// Deletes summaries and raw events whose window overlaps `cut`, once
+    /// the pass under way (if any) is done, so none of its summaries are
+    /// left behind. Agent Archive mirrors recent deletions, so its copies go
+    /// too. The cut ends at the click: what's recorded after it is kept.
+    func forget(_ cut: ForgetCut) {
         work.async { [self] in
-            store.deleteAll(since: since)
-            for (w, url) in summaryFiles() where w.end > since {
+            store.deleteAll(cut)
+            for (w, url) in summaryFiles() where cut.overlaps(w) {
                 try? FileManager.default.removeItem(at: url)
             }
-            latest = newestSummary()
-            Log.info("forgot everything since \(since)")
+            let newest = newestSummary()
+            DispatchQueue.main.async { [self] in latest = newest }
+            Log.info("forgot everything since \(cut.since) until \(cut.until)")
         }
     }
 

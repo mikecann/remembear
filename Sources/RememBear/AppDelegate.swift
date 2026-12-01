@@ -210,8 +210,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        summarizer.forget(last: 3600)
-        ShotStore.shared.prune(since: Date().addingTimeInterval(-3600))
+        let cut = ForgetCut(last: 3600)
+        summarizer.forget(cut)
+        ShotStore.shared.prune(forgetting: cut)
     }
 
     @objc private func openFolder() { NSWorkspace.shared.open(Paths.summaries) }

@@ -72,8 +72,9 @@ final class EventStore {
         }
     }
 
-    /// Deletes every raw event, for "clear the last hour" style resets.
-    func deleteAll(since: Date) {
-        for w in segments() where w.end > since { delete(w) }
+    /// Deletes the raw events of every window the cut overlaps (Forget the
+    /// Last Hour).
+    func deleteAll(_ cut: ForgetCut) {
+        for w in segments() where cut.overlaps(w) { delete(w) }
     }
 }

@@ -179,11 +179,18 @@ final class ShotStore {
     static let shared = ShotStore()
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "remembear.shots")
+    /// What Forget the Last Hour cleared, so a capture still being embedded
+    /// then isn't written back. Memory is enough: an embed in flight ends
+    /// with the app.
+    private var forgotten: [ForgetCut] = []
     static var url: URL { Paths.support.appendingPathComponent("search.sqlite") }
 
     private init() {
         queue.sync {
             guard sqlite3_open(Self.url.path, &db) == SQLITE_OK else { db = nil; return }
+            // The app writes while `remembear search` reads from another
+            // process: wait a moment for the other one rather than fail.
+            sqlite3_busy_timeout(db, 2000)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.url.path)
             sqlite3_exec(db, """
                 CREATE TABLE IF NOT EXISTS shots (id INTEGER PRIMARY KEY, at REAL NOT NULL, app TEXT NOT NULL, bundle TEXT NOT NULL,
@@ -195,6 +202,7 @@ final class ShotStore {
 
     func add(_ shot: ScreenSearch.Shot) {
         queue.async { [self] in
+            guard !forgotten.contains(where: { $0.covers(shot.at) }) else { return }
             var st: OpaquePointer?
             guard sqlite3_prepare_v2(db, "INSERT INTO shots (at, app, bundle, title, url, excerpt, vector) VALUES (?,?,?,?,?,?,?)", -1, &st, nil) == SQLITE_OK else { return }
             defer { sqlite3_finalize(st) }
@@ -229,13 +237,16 @@ final class ShotStore {
         }
     }
 
-    /// Drops captures older than `ScreenSearch.keepDays`, and with `since`,
-    /// everything from then on (Forget the Last Hour).
-    func prune(since: Date? = nil) {
+    /// Drops captures older than `ScreenSearch.keepDays`, and with a cut,
+    /// everything inside it (Forget the Last Hour), now and as it arrives.
+    func prune(forgetting cut: ForgetCut? = nil) {
         queue.async { [self] in
             let cutoff = Date().addingTimeInterval(-Double(ScreenSearch.keepDays) * 86_400).timeIntervalSince1970
             sqlite3_exec(db, "DELETE FROM shots WHERE at < \(cutoff)", nil, nil, nil)
-            if let since { sqlite3_exec(db, "DELETE FROM shots WHERE at >= \(since.timeIntervalSince1970)", nil, nil, nil) }
+            if let cut {
+                forgotten.append(cut)
+                sqlite3_exec(db, "DELETE FROM shots WHERE at >= \(cut.since.timeIntervalSince1970) AND at <= \(cut.until.timeIntervalSince1970)", nil, nil, nil)
+            }
         }
     }
 }
