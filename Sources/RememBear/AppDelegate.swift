@@ -5,7 +5,7 @@ import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings()
-    private let store = EventStore()
+    private let store = EventStore(folder: Paths.events)
     private lazy var recorder = Recorder(settings: settings, store: store)
     private lazy var summarizer = Summarizer(settings: settings, store: store)
     private lazy var setup = SetupWindowController()

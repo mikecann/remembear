@@ -90,7 +90,7 @@ final class Summarizer {
             .max { $0.key < $1.key }
         let previousBody = previous.flatMap { try? String(contentsOf: $0.value, encoding: .utf8) }.map(SummaryFile.body(of:))
         let prompt = Prompts.tenMinute(window: window, digest: digest, previousSummary: previousBody)
-        var citations = [EventStore.url(window).path]
+        var citations = [store.url(window).path]
         if let previous { citations.append(previous.value.path) }
         return write(window, model: settings.tenMinuteModel, system: Prompts.tenMinuteSystem, prompt: prompt,
                      applications: Digest.applications(events), citations: citations, detail: "\(events.count) events, \(digest.count) chars")
@@ -137,7 +137,7 @@ final class Summarizer {
             retryAfter[window] = Date().addingTimeInterval(Schedule.retryDelay(attempt: n))
             let message = "\(error)"
             DispatchQueue.main.async { [self] in lastError = message }
-            Log.info("failed \(window) (attempt \(n + 1), \(detail)): \(error)")
+            Log.info("failed \(window) (attempt \(n + 1), \(detail)): \(Self.logged(error))")
             // Only the fact goes to Sentry: the error can quote the summary.
             if n + 1 == 3 { Reporter.report(.summaryFailing) }
             return nil
@@ -164,11 +164,17 @@ final class Summarizer {
             } catch {
                 guard ClaudeLogins.isLoginProblem("\(error)") else { throw error }
                 logins.rest(login, now: Date())
-                Log.info("login \(login ?? "~/.claude") can't be used for now: \(error)")
+                Log.info("login \(login ?? "~/.claude") can't be used for now: \(Self.logged(error))")
                 lastError = error
             }
         }
-        throw lastError ?? Claude.Failure(description: "every Claude login is resting after a usage limit or sign-in problem")
+        throw lastError ?? ClaudeReply.Failure("every Claude login is resting after a usage limit or sign-in problem")
+    }
+
+    /// An error as remembear.log may keep it: never Claude's output, which
+    /// can be the summary itself (README: no activity content in the log).
+    static func logged(_ error: Error) -> String {
+        (error as? ClaudeReply.Failure)?.logged ?? "\(error)"
     }
 
     /// The account a login is signed in as, from its own .claude.json
@@ -205,13 +211,20 @@ final class Summarizer {
     /// left behind. Agent Archive mirrors recent deletions, so its copies go
     /// too. The cut ends at the click: what's recorded after it is kept.
     func forget(_ cut: ForgetCut) {
+        // From the click on, so a window read still running can't write a
+        // capture from the hour back.
+        store.forget(cut)
         work.async { [self] in
             store.deleteAll(cut)
             for (w, url) in summaryFiles() where cut.overlaps(w) {
                 try? FileManager.default.removeItem(at: url)
             }
             let newest = newestSummary()
-            DispatchQueue.main.async { [self] in latest = newest }
+            // A failure can quote a forgotten window, so it goes from the menu too.
+            DispatchQueue.main.async { [self] in
+                latest = newest
+                lastError = nil
+            }
             Log.info("forgot everything since \(cut.since) until \(cut.until)")
         }
     }
@@ -227,10 +240,6 @@ final class Summarizer {
 /// CLAUDE.md, and no saved session, so each summary is one plain model call
 /// on Mike's subscription and doesn't turn up as a thread anywhere.
 enum Claude {
-    struct Failure: Error, CustomStringConvertible {
-        let description: String
-    }
-
     static func run(settings: Settings, configDir: String?, model: String, system: String, prompt: String, timeout: TimeInterval = 300) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: settings.claudePath)
@@ -261,7 +270,7 @@ enum Claude {
         DispatchQueue.global().async { out = output.fileHandleForReading.readDataToEndOfFile(); group.leave() }
         group.enter()
         DispatchQueue.global().async { err = errors.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-        do { try p.run() } catch { throw Failure(description: "couldn't start \(settings.claudePath): \(error.localizedDescription)") }
+        do { try p.run() } catch { throw ClaudeReply.Failure("couldn't start \(settings.claudePath): \(error.localizedDescription)") }
         DispatchQueue.global().async {
             input.fileHandleForWriting.write(Data(prompt.utf8))
             try? input.fileHandleForWriting.close()
@@ -272,23 +281,6 @@ enum Claude {
         killer.cancel()
         group.wait()
 
-        guard let json = try? JSONSerialization.jsonObject(with: out) as? [String: Any] else {
-            let tail = String(decoding: err.suffix(400), as: UTF8.self) + String(decoding: out.suffix(400), as: UTF8.self)
-            throw Failure(description: "claude exited \(p.terminationStatus) without JSON: \(tail.trimmingCharacters(in: .whitespacesAndNewlines))")
-        }
-        if (json["is_error"] as? Bool) == true {
-            // Everything that might say why, so a signed-out or limited login
-            // is recognised and the next one tried. Stays in the local log;
-            // Sentry only ever gets the fixed problem.
-            var parts = [(json["result"] as? String) ?? (json["subtype"] as? String) ?? "unknown"]
-            parts += (json["errors"] as? [Any])?.map { "\($0)" } ?? []
-            let stderr = String(decoding: err.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !stderr.isEmpty { parts.append(stderr) }
-            throw Failure(description: "claude error: " + parts.joined(separator: " · "))
-        }
-        guard let result = json["result"] as? String, !result.isEmpty else {
-            throw Failure(description: "claude returned no result")
-        }
-        return result
+        return try ClaudeReply.result(out: out, err: err, status: p.terminationStatus)
     }
 }

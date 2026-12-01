@@ -48,12 +48,17 @@ public struct ClaudeLogins: Sendable {
     /// rate limited, signed out, or a sign-in past its time limit ("Failed to
     /// authenticate: this login reached its time limit", 14 Nov 2026).
     /// Overloaded and timeouts aren't: another login wouldn't help.
-    public static func isLoginProblem(_ message: String) -> Bool {
+    public static func isLoginProblem(_ message: String) -> Bool { loginProblem(message) != nil }
+
+    /// Which of those it is, in fixed words that can go in the log without
+    /// the rest of the message.
+    public static func loginProblem(_ message: String) -> String? {
         let m = message.lowercased()
+        if m.contains("hit your") && m.contains("limit") { return "hit your limit" }
         let signals = ["usage limit", "rate limit", "rate_limit", "not logged in", "please run /login", "invalid api key",
                        "authentication_error", "oauth token has expired", "credit balance is too low",
                        "failed to authenticate", "this login reached its time limit", "has been revoked"]
-        return (m.contains("hit your") && m.contains("limit")) || signals.contains { m.contains($0) }
+        return signals.first { m.contains($0) }
     }
 
     /// The name of the file in a login's folder where Threadbear keeps its
