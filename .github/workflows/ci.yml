@@ -17,4 +17,4 @@ jobs:
       - name: Test without permissions
         run: swift test
       - name: Check shell syntax
-        run: bash -n restart.sh uninstall.sh
+        run: for f in restart.sh uninstall.sh; do bash -n "$f"; done

@@ -29,7 +29,7 @@ RememBear is a native macOS 14+ menu bar app, part of Mikerosoft, that replaces 
 ```bash
 swift build
 swift test
-bash -n restart.sh uninstall.sh
+for f in restart.sh uninstall.sh; do bash -n "$f"; done
 bash restart.sh
 tail -f ~/Library/Logs/remembear.log
 ```
