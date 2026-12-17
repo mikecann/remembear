@@ -21,7 +21,16 @@ public enum ClaudeReply {
     /// shouldn't print it, but if anything does it never reaches the log or
     /// the menu.
     public static func result(out: Data, err: Data, status: Int32, hiding token: String? = nil) throws -> String {
-        let out = hide(token, in: out), err = hide(token, in: err)
+        // Raw text first, so a cut can't leave part of it; then what JSON
+        // decoding gave back, in case it was escaped.
+        do {
+            return hide(token, in: try parse(out: hide(token, in: out), err: hide(token, in: err), status: status))
+        } catch let failure as Failure {
+            throw Failure(hide(token, in: failure.description), logged: hide(token, in: failure.logged))
+        }
+    }
+
+    private static func parse(out: Data, err: Data, status: Int32) throws -> String {
         let stderr = String(decoding: err.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let json = try? JSONSerialization.jsonObject(with: out) as? [String: Any] else {
             let tail = String(decoding: err.suffix(400), as: UTF8.self) + String(decoding: out.suffix(400), as: UTF8.self)
@@ -50,6 +59,11 @@ public enum ClaudeReply {
     static func hide(_ token: String?, in data: Data) -> Data {
         guard let token, !token.isEmpty else { return data }
         let text = String(decoding: data, as: UTF8.self)
-        return text.contains(token) ? Data(text.replacingOccurrences(of: token, with: "[token]").utf8) : data
+        return text.contains(token) ? Data(hide(token, in: text).utf8) : data
+    }
+
+    static func hide(_ token: String?, in text: String) -> String {
+        guard let token, !token.isEmpty else { return text }
+        return text.replacingOccurrences(of: token, with: "[token]")
     }
 }

@@ -121,10 +121,14 @@ public struct ClaudeLogins: Sendable {
                                  workLogins: [String] = workLogins) -> String? {
         guard folder.hasPrefix("/"), !isWorkLogin(folder, workLogins: workLogins) else { return nil }
         var files: [String] = []
-        if let key = yearTokenKey(folder: folder) { files.append(secrets.appendingPathComponent("claude-year-\(key).json").path) }
+        let key = yearTokenKey(folder: folder)
+        if let key { files.append(secrets.appendingPathComponent("claude-year-\(key).json").path) }
         files.append(URL(fileURLWithPath: folder).appendingPathComponent(yearTokenFile).path)
+        // Threadbear writes the new file before deleting the old one, so a
+        // lookup in the middle of a move finds it on a second look.
+        if key != nil { files.append(files[0]) }
         var best: (token: String, madeAt: Date)?
-        for file in files {
+        for (n, file) in files.enumerated() where n < 2 || best == nil {
             guard let found = parseYearToken(readOwnFile(file)) else { continue }
             if best == nil || found.madeAt > best!.madeAt { best = found }
         }

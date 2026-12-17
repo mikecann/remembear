@@ -58,5 +58,14 @@ final class ClaudeReplyTests: XCTestCase {
         XCTAssertFalse(f.description.contains("zzzz"))
         XCTAssertFalse(f.logged.contains("zzzz"))
         XCTAssertTrue(f.logged.contains("[token]"))
+        // Escaped in JSON, it only shows once decoded.
+        let escaped = token.replacingOccurrences(of: "sk-ant-", with: #"sk\u002dant-"#)
+        let reply: ClaudeReply.Failure? = {
+            do { _ = try ClaudeReply.result(out: Data(#"{"is_error":true,"subtype":"\#(escaped)"}"#.utf8), err: Data(), status: 1, hiding: token); return nil }
+            catch { return error as? ClaudeReply.Failure }
+        }()
+        let r = try XCTUnwrap(reply)
+        XCTAssertFalse(r.description.contains("zzzz"))
+        XCTAssertFalse(r.logged.contains("zzzz"))
     }
 }
