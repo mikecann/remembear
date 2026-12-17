@@ -17,7 +17,11 @@ public enum ClaudeReply {
         }
     }
 
-    public static func result(out: Data, err: Data, status: Int32) throws -> String {
+    /// `hiding` is the year-long token the call ran on, if any: Claude
+    /// shouldn't print it, but if anything does it never reaches the log or
+    /// the menu.
+    public static func result(out: Data, err: Data, status: Int32, hiding token: String? = nil) throws -> String {
+        let out = hide(token, in: out), err = hide(token, in: err)
         let stderr = String(decoding: err.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let json = try? JSONSerialization.jsonObject(with: out) as? [String: Any] else {
             let tail = String(decoding: err.suffix(400), as: UTF8.self) + String(decoding: out.suffix(400), as: UTF8.self)
@@ -41,5 +45,11 @@ public enum ClaudeReply {
             throw Failure("claude returned no result")
         }
         return result
+    }
+
+    static func hide(_ token: String?, in data: Data) -> Data {
+        guard let token, !token.isEmpty else { return data }
+        let text = String(decoding: data, as: UTF8.self)
+        return text.contains(token) ? Data(text.replacingOccurrences(of: token, with: "[token]").utf8) : data
     }
 }

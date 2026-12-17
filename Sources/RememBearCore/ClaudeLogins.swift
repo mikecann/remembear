@@ -82,10 +82,16 @@ public struct ClaudeLogins: Sendable {
     }
 
     /// Whether `folder` is one of `workLogins`, however it's written (a
-    /// symlink, `..`, a trailing slash).
+    /// symlink, `..`, a trailing slash, another case, /System/Volumes/Data):
+    /// the same folder on disk, or the same path in any case if either isn't
+    /// there.
     public static func isWorkLogin(_ folder: String, workLogins: [String] = workLogins) -> Bool {
-        let mine = resolved(folder)
-        return workLogins.contains { resolved($0) == mine }
+        let mine = identity(folder)
+        return workLogins.contains { work in
+            let theirs = identity(work)
+            if let a = mine.node, let b = theirs.node { return a == b }
+            return mine.path.caseInsensitiveCompare(theirs.path) == .orderedSame
+        }
     }
 
     /// The name Threadbear gives a login's token file, from the login folder
@@ -94,12 +100,14 @@ public struct ClaudeLogins: Sendable {
     /// desktop/core/src/claude_token.py. The device and inode mean a folder
     /// made again at the same path never gets the previous login's token.
     public static func yearTokenKey(folder: String) -> String? {
+        guard let real = realPath(folder) else { return nil }
         var info = stat()
-        guard stat(folder, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-              let real = realpath(folder, nil) else { return nil }
-        defer { free(real) }
-        let path = String(cString: real).precomposedStringWithCanonicalMapping
-        return SHA256.hash(data: Data("\(path):\(info.st_dev):\(info.st_ino)".utf8))
+        guard stat(real, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return yearTokenKey(realPath: real, device: Int64(info.st_dev), inode: UInt64(info.st_ino))
+    }
+
+    public static func yearTokenKey(realPath: String, device: Int64, inode: UInt64) -> String {
+        SHA256.hash(data: Data("\(realPath.precomposedStringWithCanonicalMapping):\(device):\(inode)".utf8))
             .map { String(format: "%02x", $0) }.joined()
     }
 
@@ -111,7 +119,7 @@ public struct ClaudeLogins: Sendable {
     /// one to a work login.
     public static func yearToken(forLogin folder: String, secrets: URL = threadbearSecrets,
                                  workLogins: [String] = workLogins) -> String? {
-        guard !isWorkLogin(folder, workLogins: workLogins) else { return nil }
+        guard folder.hasPrefix("/"), !isWorkLogin(folder, workLogins: workLogins) else { return nil }
         var files: [String] = []
         if let key = yearTokenKey(folder: folder) { files.append(secrets.appendingPathComponent("claude-year-\(key).json").path) }
         files.append(URL(fileURLWithPath: folder).appendingPathComponent(yearTokenFile).path)
@@ -126,35 +134,60 @@ public struct ClaudeLogins: Sendable {
     /// The token in a year-long token file, if it holds one.
     public static func yearToken(_ data: Data?) -> String? { parseYearToken(data)?.token }
 
+    /// Threadbear's own test of a token (`findToken` in year-token.ts):
+    /// anything else in the file is ignored, so it can't win over a good one.
+    private static let tokenShape = try! NSRegularExpression(pattern: #"\Ask-ant-oat01-[A-Za-z0-9_-]{40,}\z"#)
+
     private static func parseYearToken(_ data: Data?) -> (token: String, madeAt: Date)? {
         guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let token = (json["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty,
-              token.allSatisfy({ $0.isASCII && !$0.isWhitespace && !($0.asciiValue.map { $0 < 0x20 || $0 == 0x7F } ?? true) })
+              let token = json["token"] as? String,
+              tokenShape.firstMatch(in: token, range: NSRange(token.startIndex..., in: token)) != nil
         else { return nil }
-        let made = json["madeAt"] as? String
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let madeAt = made.flatMap { ISO8601DateFormatter().date(from: $0) ?? withFraction.date(from: $0) } ?? .distantPast
-        return (token, madeAt)
+        return (token, (json["madeAt"] as? String).flatMap(date) ?? .distantPast)
+    }
+
+    /// An ISO 8601 date as JavaScript's `Date.parse` takes it from either
+    /// writer: with or without fractions of a second, or a day alone.
+    private static func date(_ text: String) -> Date? {
+        let options: [ISO8601DateFormatter.Options] = [[.withInternetDateTime], [.withInternetDateTime, .withFractionalSeconds], [.withFullDate]]
+        for option in options {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = option
+            if let d = f.date(from: text) { return d }
+        }
+        return nil
     }
 
     /// A small file of this user's, read only if it's a plain file with one
     /// name: not a symlink or a hard link that could pass another file off
-    /// as this login's token.
-    private static func readOwnFile(_ path: String) -> Data? {
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-              info.st_uid == getuid(), info.st_size <= 16384 else { return nil }
-        return try? handle.readToEnd()
+    /// as this login's token. Threadbear replaces the file by renaming a new
+    /// one over it, so a file that lost its name as it was opened is opened
+    /// again.
+    private static func readOwnFile(_ path: String, tries: Int = 3) -> Data? {
+        for _ in 0..<tries {
+            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+                  info.st_size <= 16384 else { return nil }
+            if info.st_nlink == 0 { continue }
+            guard info.st_nlink == 1 else { return nil }
+            return try? handle.read(upToCount: 16384)
+        }
+        return nil
     }
 
-    private static func resolved(_ path: String) -> String {
-        guard let real = realpath(path, nil) else { return (path as NSString).standardizingPath }
+    private static func realPath(_ path: String) -> String? {
+        guard let real = realpath(path, nil) else { return nil }
         defer { free(real) }
         return String(cString: real)
+    }
+
+    private static func identity(_ path: String) -> (path: String, node: [UInt64]?) {
+        var info = stat()
+        let node = stat(path, &info) == 0 ? [UInt64(UInt32(bitPattern: info.st_dev)), UInt64(info.st_ino)] : nil
+        return (realPath(path) ?? (path as NSString).standardizingPath, node)
     }
 
     /// Screen history must never go through a work account (Mike's Convex

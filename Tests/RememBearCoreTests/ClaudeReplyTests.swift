@@ -45,4 +45,18 @@ final class ClaudeReplyTests: XCTestCase {
         let odd = try XCTUnwrap(failure(out: #"{"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}"#))
         XCTAssertEqual(odd.logged, "claude error: unknown")
     }
+
+    // The year-long token a call ran on never reaches the log or the menu,
+    // even if something prints it.
+    func testHidesTheTokenFromAFailure() throws {
+        let token = "sk-ant-oat01-" + String(repeating: "z", count: 48)
+        let failed: ClaudeReply.Failure? = {
+            do { _ = try ClaudeReply.result(out: Data("partial \(token)".utf8), err: Data("+ export T=\(token)".utf8), status: 1, hiding: token); return nil }
+            catch { return error as? ClaudeReply.Failure }
+        }()
+        let f = try XCTUnwrap(failed)
+        XCTAssertFalse(f.description.contains("zzzz"))
+        XCTAssertFalse(f.logged.contains("zzzz"))
+        XCTAssertTrue(f.logged.contains("[token]"))
+    }
 }

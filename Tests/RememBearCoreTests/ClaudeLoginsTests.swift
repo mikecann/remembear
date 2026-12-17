@@ -64,7 +64,12 @@ final class ClaudeLoginsTests: XCTestCase {
     // Threadbear keeps a login's year-long `claude setup-token` token in
     // threadbear-token.json in the login's folder.
     func testReadsAYearLongToken() {
-        XCTAssertEqual(ClaudeLogins.yearToken(Data(#"{"madeAt":"2026-11-17T23:38:54Z","token":"sk-ant-oat01-abc"}"#.utf8)), "sk-ant-oat01-abc")
+        let good = "sk-ant-oat01-" + String(repeating: "Ab3_-", count: 9)
+        XCTAssertEqual(ClaudeLogins.yearToken(Data(#"{"madeAt":"2026-11-17T23:38:54Z","token":"\#(good)"}"#.utf8)), good)
+        // Only Threadbear's shape of token counts, as in its findToken.
+        XCTAssertNil(ClaudeLogins.yearToken(Data(#"{"token":"sk-ant-oat01-abc"}"#.utf8)))
+        XCTAssertNil(ClaudeLogins.yearToken(Data(#"{"token":"\#(good)\n"}"#.utf8)))
+        XCTAssertNil(ClaudeLogins.yearToken(Data(#"{"token":" \#(good)"}"#.utf8)))
         XCTAssertNil(ClaudeLogins.yearToken(Data(#"{"madeAt":"2026-11-17T23:38:54Z"}"#.utf8)))
         XCTAssertNil(ClaudeLogins.yearToken(Data(#"{"token":"  "}"#.utf8)))
         // A token broken over lines can't go in a header, and the error that
@@ -114,6 +119,35 @@ final class ClaudeLoginsTests: XCTestCase {
         XCTAssertNil(ClaudeLogins.yearTokenKey(folder: l.root.appendingPathComponent("missing").path))
     }
 
+    // Vectors from Threadbear's formula in Python (claude_token.py), so a
+    // change here that would stop matching its file names fails.
+    func testYearTokenKeyIsThreadbearsFormula() {
+        XCTAssertEqual(ClaudeLogins.yearTokenKey(realPath: "/Users/someone/Library/Application Support/Token Stats/Accounts/claude-1", device: 16777234, inode: 4321987),
+                       "a301c68f9258377ea047fc155f74c8cf3496851ab9917533809345e4521e0925")
+        // A decomposed accent is composed first (NFC).
+        XCTAssertEqual(ClaudeLogins.yearTokenKey(realPath: "/tmp/Cafe\u{301}", device: 1, inode: 2),
+                       "03dd2074b8fdc199e939381cca93f0da813632a90b622af9fcab752057c083b1")
+    }
+
+    func testOnlyAFullPathGetsAToken() throws {
+        let l = try makeLogins()
+        try tokenFile(token1).write(to: URL(fileURLWithPath: l.mine).appendingPathComponent(ClaudeLogins.yearTokenFile))
+        let cwd = FileManager.default.currentDirectoryPath
+        FileManager.default.changeCurrentDirectoryPath(l.root.appendingPathComponent("Accounts").path)
+        defer { FileManager.default.changeCurrentDirectoryPath(cwd) }
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: "claude-1", secrets: l.secrets, workLogins: [l.work]))
+    }
+
+    func testABadTokenNeverWinsOverAGoodOne() throws {
+        let l = try makeLogins()
+        try tokenFile(token1, madeAt: "2026-12-16T01:18:00Z").write(to: secretFile(l.secrets, for: l.mine))
+        try tokenFile("placeholder", madeAt: "2026-12-17T00:00:00Z").write(to: URL(fileURLWithPath: l.mine).appendingPathComponent(ClaudeLogins.yearTokenFile))
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token1)
+        // A day alone is still a date, as JavaScript reads it.
+        try tokenFile(token2, madeAt: "2026-12-17").write(to: URL(fileURLWithPath: l.mine).appendingPathComponent(ClaudeLogins.yearTokenFile))
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token2)
+    }
+
     func testReadsALoginsTokenFromThreadbearsSecrets() throws {
         let l = try makeLogins()
         try tokenFile(token1, madeAt: "2026-12-16T01:18:00.000Z").write(to: secretFile(l.secrets, for: l.mine))
@@ -150,6 +184,10 @@ final class ClaudeLoginsTests: XCTestCase {
         XCTAssertTrue(ClaudeLogins.isWorkLogin(link, workLogins: [l.work]))
         XCTAssertNil(ClaudeLogins.yearToken(forLogin: link, secrets: l.secrets, workLogins: [l.work]))
         XCTAssertFalse(ClaudeLogins.isWorkLogin(l.mine, workLogins: [l.work]))
+        // In another case, whether or not the folder is there yet.
+        XCTAssertTrue(ClaudeLogins.isWorkLogin(l.work.replacingOccurrences(of: "claude-2", with: "Claude-2"), workLogins: [l.work]))
+        XCTAssertTrue(ClaudeLogins.isWorkLogin(l.root.appendingPathComponent("Missing/Claude-2").path,
+                                               workLogins: [l.root.appendingPathComponent("Missing/claude-2").path]))
         // The real list names Token Stats' claude-2, and only that.
         let accounts = NSHomeDirectory() + "/Library/Application Support/Token Stats/Accounts"
         XCTAssertTrue(ClaudeLogins.isWorkLogin(accounts + "/claude-2"))
@@ -183,6 +221,14 @@ final class ClaudeLoginsTests: XCTestCase {
         XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
         try FileManager.default.removeItem(at: target)
         try FileManager.default.linkItem(at: elsewhere, to: target)
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+        // The same for the old file in the login's folder.
+        let old = URL(fileURLWithPath: l.mine).appendingPathComponent(ClaudeLogins.yearTokenFile)
+        try FileManager.default.createSymbolicLink(at: old, withDestinationURL: elsewhere)
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+        // And a file too big to be a token file.
+        try FileManager.default.removeItem(at: target)
+        try (tokenFile(token1).dropLast() + Data(#","pad":""#.utf8) + Data(repeating: 0x61, count: 20000) + Data(#""}"#.utf8)).write(to: target)
         XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
     }
 }

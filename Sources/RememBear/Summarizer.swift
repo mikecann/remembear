@@ -151,10 +151,10 @@ final class Summarizer {
         logins.configure(main: settings.claudeConfigDir, fallbacks: settings.claudeFallbackConfigDirs)
         var lastError: Error?
         for login in logins.candidates(now: Date()) {
-            guard !ClaudeLogins.isWorkLogin(login ?? NSHomeDirectory() + "/.claude"),
+            guard login.map({ $0.hasPrefix("/") }) ?? true, !ClaudeLogins.isWorkLogin(login ?? NSHomeDirectory() + "/.claude"),
                   ClaudeLogins.isPersonalAccount(email: Self.accountEmail(login)) else {
                 logins.rest(login, now: Date())
-                Log.info("skipped login \(login ?? "~/.claude"): not a personal account, or it can't say which")
+                Log.info("skipped login \(login ?? "~/.claude"): not a personal account, or it can't say which, or not a full path")
                 continue
             }
             do {
@@ -254,9 +254,11 @@ enum Claude {
         // A year-long token outlasts the login's own sign-in. It can't say
         // which account it's for, so like Threadbear this trusts the one
         // filed under a login's folder to be that login's account.
-        if let token = ClaudeLogins.yearToken(forLogin: configDir ?? "\(home)/.claude") {
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-        }
+        let folder = configDir ?? "\(home)/.claude"
+        // Checked again here, just before launch, as well as in the login loop.
+        guard !ClaudeLogins.isWorkLogin(folder) else { throw ClaudeReply.Failure("not a personal login") }
+        let token = ClaudeLogins.yearToken(forLogin: folder)
+        if let token { env["CLAUDE_CODE_OAUTH_TOKEN"] = token }
         p.environment = env
         let input = Pipe(), output = Pipe(), errors = Pipe()
         p.standardInput = input
@@ -280,6 +282,6 @@ enum Claude {
         killer.cancel()
         group.wait()
 
-        return try ClaudeReply.result(out: out, err: err, status: p.terminationStatus)
+        return try ClaudeReply.result(out: out, err: err, status: p.terminationStatus, hiding: token)
     }
 }
