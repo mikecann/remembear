@@ -74,4 +74,115 @@ final class ClaudeLoginsTests: XCTestCase {
         XCTAssertNil(ClaudeLogins.yearToken(Data("not json".utf8)))
         XCTAssertNil(ClaudeLogins.yearToken(nil))
     }
+
+    // Since 16 Dec 2026 Threadbear keeps each login's token in its secrets
+    // folder, named by a hash of the login folder, and has moved the old
+    // threadbear-token.json files there.
+    private func makeLogins() throws -> (root: URL, secrets: URL, mine: String, other: String, work: String) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("remembear-logins-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let secrets = root.appendingPathComponent("secrets")
+        let accounts = root.appendingPathComponent("Accounts")
+        for dir in [secrets] + ["claude-1", "claude-2", "claude-3"].map({ accounts.appendingPathComponent($0) }) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return (root, secrets, accounts.appendingPathComponent("claude-1").path,
+                accounts.appendingPathComponent("claude-3").path, accounts.appendingPathComponent("claude-2").path)
+    }
+
+    private let token1 = "sk-ant-oat01-" + String(repeating: "a", count: 48)
+    private let token2 = "sk-ant-oat01-" + String(repeating: "b", count: 48)
+
+    private func tokenFile(_ token: String, madeAt: String? = nil) -> Data {
+        var json = ["token": token]
+        json["madeAt"] = madeAt
+        return try! JSONSerialization.data(withJSONObject: json)
+    }
+
+    private func secretFile(_ secrets: URL, for login: String) -> URL {
+        secrets.appendingPathComponent("claude-year-\(ClaudeLogins.yearTokenKey(folder: login)!).json")
+    }
+
+    func testYearTokenKeyNamesTheFolder() throws {
+        let l = try makeLogins()
+        let key = try XCTUnwrap(ClaudeLogins.yearTokenKey(folder: l.mine))
+        XCTAssertEqual(key.count, 64)
+        XCTAssertTrue(key.allSatisfy { "0123456789abcdef".contains($0) })
+        // The same folder however it's written; another folder differs.
+        XCTAssertEqual(ClaudeLogins.yearTokenKey(folder: l.mine + "/../claude-1/"), key)
+        XCTAssertNotEqual(ClaudeLogins.yearTokenKey(folder: l.other), key)
+        XCTAssertNil(ClaudeLogins.yearTokenKey(folder: l.root.appendingPathComponent("missing").path))
+    }
+
+    func testReadsALoginsTokenFromThreadbearsSecrets() throws {
+        let l = try makeLogins()
+        try tokenFile(token1, madeAt: "2026-12-16T01:18:00.000Z").write(to: secretFile(l.secrets, for: l.mine))
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token1)
+        // Another login has no token of its own and must not get this one.
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.other, secrets: l.secrets, workLogins: [l.work]))
+    }
+
+    func testNeverUsesATokenFiledUnderAnotherKey() throws {
+        let l = try makeLogins()
+        // A token filed under claude-3's key isn't claude-1's.
+        try tokenFile(token1).write(to: secretFile(l.secrets, for: l.other))
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+        // Nor is a token for a folder that was deleted and made again at the
+        // same path: it's a new login with a new inode.
+        let old = secretFile(l.secrets, for: l.mine)
+        try tokenFile(token2).write(to: old)
+        let parked = l.root.appendingPathComponent("parked").path
+        try FileManager.default.moveItem(atPath: l.mine, toPath: parked) // keeps the old inode in use
+        try FileManager.default.createDirectory(atPath: l.mine, withIntermediateDirectories: true)
+        XCTAssertNotEqual(secretFile(l.secrets, for: l.mine), old)
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+    }
+
+    func testNeverGivesTheConvexLoginAToken() throws {
+        let l = try makeLogins()
+        try tokenFile(token1).write(to: secretFile(l.secrets, for: l.work))
+        try tokenFile(token1).write(to: URL(fileURLWithPath: l.work).appendingPathComponent(ClaudeLogins.yearTokenFile))
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.work, secrets: l.secrets, workLogins: [l.work]))
+        // However the folder is written, including through a symlink.
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.work + "/", secrets: l.secrets, workLogins: [l.work]))
+        let link = l.root.appendingPathComponent("link").path
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: l.work)
+        XCTAssertTrue(ClaudeLogins.isWorkLogin(link, workLogins: [l.work]))
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: link, secrets: l.secrets, workLogins: [l.work]))
+        XCTAssertFalse(ClaudeLogins.isWorkLogin(l.mine, workLogins: [l.work]))
+        // The real list names Token Stats' claude-2, and only that.
+        let accounts = NSHomeDirectory() + "/Library/Application Support/Token Stats/Accounts"
+        XCTAssertTrue(ClaudeLogins.isWorkLogin(accounts + "/claude-2"))
+        XCTAssertFalse(ClaudeLogins.isWorkLogin(accounts + "/claude-1"))
+        XCTAssertFalse(ClaudeLogins.isWorkLogin(NSHomeDirectory() + "/.claude"))
+    }
+
+    func testFallsBackToTheOldFileAndPrefersTheNewerToken() throws {
+        let l = try makeLogins()
+        let old = URL(fileURLWithPath: l.mine).appendingPathComponent(ClaudeLogins.yearTokenFile)
+        try tokenFile(token2, madeAt: "2026-11-17T23:38:54Z").write(to: old)
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token2)
+        let new = secretFile(l.secrets, for: l.mine)
+        try tokenFile(token1, madeAt: "2026-12-16T01:18:00.123Z").write(to: new)
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token1)
+        // An older Threadbear can still finish making a token in the old place.
+        try tokenFile(token2, madeAt: "2026-12-17T00:00:00Z").write(to: old)
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token2)
+        // With no dates, the secrets copy wins.
+        try tokenFile(token2).write(to: old)
+        try tokenFile(token1).write(to: new)
+        XCTAssertEqual(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]), token1)
+    }
+
+    func testIgnoresATokenFileThatIsALink() throws {
+        let l = try makeLogins()
+        let elsewhere = l.root.appendingPathComponent("elsewhere.json")
+        try tokenFile(token1).write(to: elsewhere)
+        let target = secretFile(l.secrets, for: l.mine)
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: elsewhere)
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.linkItem(at: elsewhere, to: target)
+        XCTAssertNil(ClaudeLogins.yearToken(forLogin: l.mine, secrets: l.secrets, workLogins: [l.work]))
+    }
 }

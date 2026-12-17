@@ -151,7 +151,8 @@ final class Summarizer {
         logins.configure(main: settings.claudeConfigDir, fallbacks: settings.claudeFallbackConfigDirs)
         var lastError: Error?
         for login in logins.candidates(now: Date()) {
-            guard ClaudeLogins.isPersonalAccount(email: Self.accountEmail(login)) else {
+            guard !ClaudeLogins.isWorkLogin(login ?? NSHomeDirectory() + "/.claude"),
+                  ClaudeLogins.isPersonalAccount(email: Self.accountEmail(login)) else {
                 logins.rest(login, now: Date())
                 Log.info("skipped login \(login ?? "~/.claude"): not a personal account, or it can't say which")
                 continue
@@ -251,11 +252,9 @@ enum Claude {
                    "PATH": "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
         if let configDir { env["CLAUDE_CONFIG_DIR"] = configDir }
         // A year-long token outlasts the login's own sign-in. It can't say
-        // which account it's for, so like Threadbear this trusts the one in
-        // a login's folder to be that login's account.
-        let folder = configDir ?? "\(home)/.claude"
-        let file = URL(fileURLWithPath: folder).appendingPathComponent(ClaudeLogins.yearTokenFile)
-        if let token = ClaudeLogins.yearToken(FileManager.default.contents(atPath: file.path)) {
+        // which account it's for, so like Threadbear this trusts the one
+        // filed under a login's folder to be that login's account.
+        if let token = ClaudeLogins.yearToken(forLogin: configDir ?? "\(home)/.claude") {
             env["CLAUDE_CODE_OAUTH_TOKEN"] = token
         }
         p.environment = env
